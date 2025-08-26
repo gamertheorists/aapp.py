@@ -1,0 +1,335 @@
+import re
+import io
+import time
+import json
+from datetime import datetime
+from typing import Dict, List, Optional, Tuple
+
+import requests
+import pandas as pd
+import streamlit as st
+from lxml import etree
+
+# =======================
+# CONFIG
+# =======================
+
+# Put a real contact here to comply with SEC fair-use guidance:
+USER_AGENT = "YourNameContact@example.com SuperinvestorTracker/1.0"
+
+# Default “superinvestors” to track (CIKs MUST be 10 digits, zero-padded)
+# You can add more in the UI.
+DEFAULT_FUNDS = {
+    # name: CIK
+    "Berkshire Hathaway (Warren Buffett)": "0001067983",
+    "Pershing Square (Bill Ackman)": "0001469219",
+    "Bridgewater Associates (Ray Dalio)": "0001350694",
+    "Soros Fund Management (George Soros)": "0001029160",
+    "Baupost Group (Seth Klarman)": "0001061768",
+    "Tiger Global Management": "0001167483",
+    "Third Point (Dan Loeb)": "0001079114",
+    "ARK Investment Management (Cathie Wood)": "0001697748",
+    "Coatue Management": "0001167485",
+    "Duquesne Family Office (Stan Druckenmiller)": "0001563722",
+    "Scion Asset Management (Michael Burry)": "0001649339",
+}
+
+SEC_BASE = "https://data.sec.gov"
+HEADERS = {
+    "User-Agent": USER_AGENT,
+    "Accept-Encoding": "gzip, deflate",
+    "Host": "data.sec.gov",
+}
+
+# =======================
+# UTILITIES
+# =======================
+
+def sec_get(url: str, headers: Optional[Dict]=None, max_retries: int=3, sleep=0.5) -> requests.Response:
+    """Basic GET with retry + polite delay."""
+    h = HEADERS.copy()
+    if headers:
+        h.update(headers)
+    last_err = None
+    for _ in range(max_retries):
+        try:
+            resp = requests.get(url, headers=h, timeout=30)
+            if resp.status_code == 200:
+                return resp
+            last_err = f"HTTP {resp.status_code}"
+        except Exception as e:
+            last_err = str(e)
+        time.sleep(sleep)
+    raise RuntimeError(f"Failed GET {url}: {last_err}")
+
+def clean_accession(acc: str) -> str:
+    # accession like "0001067983-24-000030" -> "0001067983-24-000030" (already fine)
+    return acc
+
+def accession_to_folder(cik: str, accession: str) -> str:
+    # Archive path uses no dashes in the second component
+    # e.g. /Archives/edgar/data/1067983/000106798324000030/
+    digits = re.sub(r"-", "", accession)
+    return f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{digits}/"
+
+def find_info_table_links(html_text: str) -> List[str]:
+    # Look for common info-table names in the filing index page
+    # e.g. informationtable.xml, infotable.xml, form13fInfoTable.xml
+    pattern = re.compile(
+        r'href="([^"]+(information|info)table[^"]+\.xml)"', re.IGNORECASE
+    )
+    return [m.group(1) for m in pattern.finditer(html_text)]
+
+def parse_13f_xml(xml_bytes: bytes) -> pd.DataFrame:
+    # Parse 13F InfoTable XML
+    # Common tags: infoTable, nameOfIssuer, titleOfClass, cusip, value, sshPrnamt, sshPrnamtType
+    root = etree.parse(io.BytesIO(xml_bytes))
+    ns = root.getroot().nsmap
+    # some files have default ns -> use wildcard
+    tables = root.findall(".//{*}infoTable")
+    rows = []
+    for t in tables:
+        def get(tag):
+            el = t.find(f".//{{*}}{tag}")
+            return el.text.strip() if el is not None and el.text else None
+        rows.append({
+            "issuer": get("nameOfIssuer"),
+            "class": get("titleOfClass"),
+            "cusip": get("cusip"),
+            # 'value' is in thousands of USD per 13F standard
+            "value_thousands": float(get("value") or 0.0),
+            "shares": float(get("sshPrnamt") or 0.0),
+            "share_type": get("sshPrnamtType"),
+            "putCall": get("putCall"),
+        })
+    df = pd.DataFrame(rows)
+    if not df.empty:
+        df["value_usd"] = df["value_thousands"] * 1000.0
+    return df
+
+def latest_and_prev_13f(cik: str) -> Tuple[Optional[dict], Optional[dict]]:
+    """
+    Return (latest, previous) 13F filings metadata from submissions JSON.
+    """
+    url = f"{SEC_BASE}/submissions/CIK{cik}.json"
+    data = sec_get(url).json()
+    recent = data.get("filings", {}).get("recent", {})
+    forms = recent.get("form", [])
+    accs = recent.get("accessionNumber", [])
+    prim_docs = recent.get("primaryDocument", [])
+    filing_dates = recent.get("filingDate", [])
+
+    # Collect only 13F-HR (exclude 13F-NT and others)
+    items = []
+    for i, f in enumerate(forms):
+        if f and f.upper().startswith("13F-HR"):
+            items.append({
+                "accession": accs[i],
+                "primary": prim_docs[i],
+                "filingDate": filing_dates[i],
+            })
+    if not items:
+        return None, None
+    items_sorted = sorted(items, key=lambda d: d["filingDate"], reverse=True)
+    latest = items_sorted[0]
+    prev = items_sorted[1] if len(items_sorted) > 1 else None
+    return latest, prev
+
+def load_13f_table_for_filing(cik: str, filing_meta: dict) -> pd.DataFrame:
+    """
+    Given filing metadata, locate an information table XML and parse to DF.
+    """
+    if not filing_meta:
+        return pd.DataFrame()
+    acc = clean_accession(filing_meta["accession"])
+    base = accession_to_folder(cik, acc)
+
+    # 1) open the filing index page
+    index_url = base + "index.html"
+    idx = sec_get(index_url, headers={"Host": "www.sec.gov"})
+    links = find_info_table_links(idx.text)
+    # Fallback: try the primary doc if index didn't expose the info table
+    candidates = [l if l.startswith("http") else base + l for l in links]
+    if not candidates and filing_meta.get("primary"):
+        primary_url = base + filing_meta["primary"]
+        prim = sec_get(primary_url, headers={"Host": "www.sec.gov"})
+        more = find_info_table_links(prim.text)
+        candidates = [l if l.startswith("http") else base + l for l in more]
+
+    if not candidates:
+        return pd.DataFrame()
+
+    # Use first XML candidate
+    xml_url = candidates[0]
+    xml_resp = sec_get(xml_url, headers={"Host": "www.sec.gov"})
+    return parse_13f_xml(xml_resp.content)
+
+def compare_quarters(df_new: pd.DataFrame, df_old: pd.DataFrame) -> pd.DataFrame:
+    """
+    Join by CUSIP + class + issuer, compute value and share deltas.
+    """
+    keycols = ["cusip", "class", "issuer"]
+    for df in (df_new, df_old):
+        if "value_usd" not in df.columns and "value_thousands" in df.columns:
+            df["value_usd"] = df["value_thousands"] * 1000.0
+
+    new = df_new.copy()
+    old = df_old.copy()
+    new["is_new_position"] = False
+
+    m = pd.merge(
+        new, old[keycols + ["value_usd", "shares"]],
+        on=keycols, how="left", suffixes=("", "_prev")
+    )
+    m["value_usd_prev"] = m["value_usd_prev"].fillna(0.0)
+    m["shares_prev"] = m["shares_prev"].fillna(0.0)
+    m["is_new_position"] = m["value_usd_prev"] == 0.0
+    m["value_change"] = m["value_usd"] - m["value_usd_prev"]
+    m["shares_change"] = m["shares"] - m["shares_prev"]
+    # Percent change—handle div by zero
+    m["value_change_pct"] = m.apply(
+        lambda r: (r["value_change"] / r["value_usd_prev"] * 100.0) if r["value_usd_prev"] > 0 else None, axis=1
+    )
+    return m
+
+@st.cache_data(ttl=60*60)
+def load_fund_deltas(cik: str) -> Tuple[pd.DataFrame, str, Optional[str]]:
+    """
+    Load latest and previous tables for a fund, return comparison DF + filing dates.
+    """
+    latest, prev = latest_and_prev_13f(cik)
+    if not latest:
+        return pd.DataFrame(), "", None
+
+    new_df = load_13f_table_for_filing(cik, latest)
+    if new_df.empty:
+        return pd.DataFrame(), latest["filingDate"], None
+
+    if prev:
+        old_df = load_13f_table_for_filing(cik, prev)
+    else:
+        old_df = pd.DataFrame(columns=new_df.columns)
+
+    comp = compare_quarters(new_df, old_df)
+    return comp, latest["filingDate"], prev["filingDate"] if prev else None
+
+def fmt_money(x: Optional[float]) -> str:
+    if x is None or pd.isna(x):
+        return ""
+    return "${:,.0f}".format(x)
+
+def fmt_pct(x: Optional[float]) -> str:
+    if x is None or pd.isna(x):
+        return ""
+    return "{:.1f}%".format(x)
+
+# =======================
+# UI
+# =======================
+
+st.set_page_config(page_title="Superinvestor Tracker", page_icon="📈", layout="wide")
+st.title("📈 Superinvestor Tracker")
+st.caption("Pulls 13F filings from SEC, shows new buys and adds. Not investment advice.")
+
+with st.sidebar:
+    st.header("Funds")
+    # Editable list
+    fund_dict = DEFAULT_FUNDS.copy()
+
+    st.markdown("Add another fund (Name + 10-digit CIK):")
+    new_name = st.text_input("Fund name")
+    new_cik = st.text_input("Fund CIK (10 digits, zero-padded)", help="Example: 0001067983")
+    add_btn = st.button("Add fund")
+    if add_btn:
+        new_cik_clean = re.sub(r"\D", "", new_cik or "")
+        if len(new_cik_clean) > 0:
+            new_cik_clean = new_cik_clean.zfill(10)
+        if new_name and len(new_cik_clean) == 10:
+            fund_dict[new_name] = new_cik_clean
+            st.success(f"Added {new_name} ({new_cik_clean})")
+        else:
+            st.error("Please provide a name and a valid 10-digit CIK.")
+
+    selected_funds = st.multiselect(
+        "Select investors", list(fund_dict.keys()), default=list(fund_dict.keys())[:4]
+    )
+
+    min_value_usd = st.number_input("Min position value (latest, USD)", value=1_000_000, step=500_000)
+    show_only_new = st.checkbox("Only show brand-new positions", value=False)
+    sort_choice = st.selectbox(
+        "Sort by",
+        ["Dollar add (desc)", "Percent add (desc)", "Latest position size (desc)", "Shares add (desc)"]
+    )
+
+    st.divider()
+    st.markdown("**SEC etiquette:** Use a real `User-Agent` (email/org) in code. Calls are rate-limited. Be patient on first load.")
+
+tabs = st.tabs(selected_funds if selected_funds else ["No fund selected"])
+
+if not selected_funds:
+    st.info("Pick at least one fund on the left.")
+else:
+    for i, name in enumerate(selected_funds):
+        with tabs[i]:
+            cik = fund_dict[name]
+            try:
+                df, latest_date, prev_date = load_fund_deltas(cik)
+            except Exception as e:
+                st.error(f"Failed loading {name}: {e}")
+                continue
+
+            st.subheader(name)
+            filed_str = f"Latest 13F filed: **{latest_date or 'N/A'}**"
+            if prev_date:
+                filed_str += f" · Previous: **{prev_date}**"
+            st.caption(filed_str)
+
+            if df.empty:
+                st.warning("No holdings table found for the most recent filing.")
+                continue
+
+            # Filter + sort
+            view = df.copy()
+            view = view[view["value_usd"] >= min_value_usd]
+            if show_only_new:
+                view = view[view["is_new_position"]]
+
+            # Sorting
+            if sort_choice.startswith("Dollar add"):
+                view = view.sort_values("value_change", ascending=False)
+            elif sort_choice.startswith("Percent add"):
+                view = view.sort_values(
+                    view["value_change_pct"].fillna(-1e9), ascending=False
+                )
+            elif sort_choice.startswith("Latest position size"):
+                view = view.sort_values("value_usd", ascending=False)
+            elif sort_choice.startswith("Shares add"):
+                view = view.sort_values("shares_change", ascending=False)
+
+            # Pretty columns
+            pretty = view.copy()
+            pretty["Latest Value"] = pretty["value_usd"].apply(fmt_money)
+            pretty["Δ Value"] = pretty["value_change"].apply(fmt_money)
+            pretty["Δ Value %"] = pretty["value_change_pct"].apply(fmt_pct)
+            pretty["Shares"] = pretty["shares"].map(lambda x: "{:,.0f}".format(x))
+            pretty["Δ Shares"] = pretty["shares_change"].map(lambda x: "{:,.0f}".format(x))
+
+            show_cols = [
+                "issuer", "class", "cusip",
+                "Latest Value", "Δ Value", "Δ Value %",
+                "Shares", "Δ Shares", "putCall", "is_new_position"
+            ]
+            pretty = pretty[show_cols].rename(columns={
+                "issuer": "Issuer",
+                "class": "Class",
+                "cusip": "CUSIP",
+                "putCall": "Put/Call",
+                "is_new_position": "New?"
+            })
+
+            st.dataframe(pretty, use_container_width=True, hide_index=True)
+
+            st.caption(
+                "Notes: Values are from 13F info tables and reflect long U.S. equity positions (puts/calls shown when reported). "
+                "Values are as of the filing’s quarter-end and reported in thousands of USD by filers; this app converts to USD."
+            )
